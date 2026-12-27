@@ -45,9 +45,11 @@ if [ "$kind" = full ]; then
   dir="$(mktemp -d "$R/tmp/preflight.XXXXXX")"
   try() { # NAME COMMAND...: does the tool start here?
     local name="$1"; shift
-    if HOME="$dir" XDG_CONFIG_HOME="$dir" XDG_DATA_HOME="$dir" XDG_STATE_HOME="$dir" XDG_CACHE_HOME="$dir" timeout 20 "$@" >"$dir/$name.out" 2>&1 </dev/null; then echo READY > "$dir/$name.state"; else echo FAILED > "$dir/$name.state"; fi
+    # setsid: no controlling terminal, so a tool that touches the tty (iris) is not stopped by
+    # SIGTTOU. timeout -k: a stopped or stuck child is killed, so the wait below always returns.
+    if HOME="$dir" XDG_CONFIG_HOME="$dir" XDG_DATA_HOME="$dir" XDG_STATE_HOME="$dir" XDG_CACHE_HOME="$dir" setsid timeout -k 2 20 "$@" >"$dir/$name.out" 2>&1 </dev/null; then echo READY > "$dir/$name.state"; else echo FAILED > "$dir/$name.state"; fi
   }
-  try Neovim "$R/nvim/bin/nvim" --version & try OpenCode "$R/bin/opencode" --version & try IRIS "$R/bin/iris" --version &
+  try Neovim "$R/nvim/bin/nvim" --version & try OpenCode "$R/bin/opencode" --version & try IRIS "$R/bin/iris" version &
   try tmux "$R/bin/tmux" -V & try sqlite3 "$R/bin/sqlite3" -version & try age "$R/bin/age" --version & try gitleaks "$R/bin/gitleaks" version &
   try osquery "$R/bin/osqueryi" --version & try trivy "$R/bin/trivy" --version & try ClamAV "$R/bin/clamscan" --version & try nmap "$R/bin/nmap" --version & try git git --version &
   wait

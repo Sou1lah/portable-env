@@ -20,3 +20,4 @@ menu/target/
 usb/bin/
 usb/security/lynis/
 usb/security/databases/
+locked-vault-*/
