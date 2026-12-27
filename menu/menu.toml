@@ -1,0 +1,79 @@
+# Personal menu. Quit the menu (q) and run `hub` again after editing.
+# key: one character, not q or /     confirm: ask before running
+# dir: where the command runs        hold: keep the window open when it ends
+
+[[item]]
+group = "Projects"
+key = "d"
+label = "Project"
+dir = "~/Projects"
+cmd = "nvim ."
+
+[[item]]
+group = "Projects"
+key = "g"
+label = "Project git"
+dir = "~/Projects"
+cmd = "lazygit"
+
+[[item]]
+group = "Projects"
+key = "f"
+label = "Browse projects"
+dir = "~/Projects"
+cmd = "yazi"
+
+[[item]]
+group = "Automation"
+key = "n"
+label = "Long task"
+dir = "~"
+cmd = "sleep 5"
+confirm = true
+hold = true
+
+[[item]]
+group = "Automation"
+key = "u"
+label = "Local web server"
+dir = "~"
+cmd = "python3 -m http.server"
+hold = true
+
+[[item]]
+group = "System"
+key = "t"
+label = "System stats"
+cmd = "btop"
+
+[[item]]
+group = "System"
+key = "x"
+label = "Docker"
+cmd = "lazydocker"
+
+[[item]]
+group = "System"
+key = "k"
+label = "Virtual machine"
+cmd = "virt-manager"
+confirm = true
+
+[[item]]
+group = "Quick"
+key = "c"
+label = "Claude"
+cmd = "claude"
+
+[[item]]
+group = "Quick"
+key = "s"
+label = "Shell"
+cmd = "zsh"
+
+[[item]]
+group = "Quick"
+key = "p"
+label = "Send a file"
+cmd = "yazi"
+hold = true

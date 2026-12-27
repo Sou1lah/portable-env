@@ -1,0 +1,118 @@
+# `cmd` is the choice handled by interactive_menu in supercheck.
+title = "SUPERCHECK"
+theme = "cyberpunk"
+
+[[item]]
+group = "Scan"
+key = "1"
+label = "System security"
+cmd = "1"
+
+[[item]]
+group = "Scan"
+key = "2"
+label = "Secrets and keys"
+cmd = "2"
+
+[[item]]
+group = "Scan"
+key = "3"
+label = "AI agent privacy"
+cmd = "3"
+
+[[item]]
+group = "Scan"
+key = "4"
+label = "Personal data"
+cmd = "4"
+
+[[item]]
+group = "Scan"
+key = "5"
+label = "Network"
+cmd = "5"
+
+[[item]]
+group = "Scan"
+key = "6"
+label = "Malware"
+cmd = "6"
+
+[[item]]
+group = "Scan"
+key = "7"
+label = "Vulnerabilities"
+cmd = "7"
+
+[[item]]
+group = "Scan"
+key = "8"
+label = "Residual traces"
+cmd = "8"
+
+[[item]]
+group = "Scan"
+key = "o"
+label = "OS database"
+cmd = "o"
+
+[[item]]
+group = "Scan"
+key = "p"
+label = "Another device"
+cmd = "p"
+
+[[item]]
+group = "Results"
+key = "9"
+label = "Complete check"
+cmd = "9"
+
+[[item]]
+group = "Results"
+key = "0"
+label = "Protection center"
+cmd = "0"
+
+[[item]]
+group = "Results"
+key = "r"
+label = "Browse reports"
+cmd = "r"
+
+[[item]]
+group = "Results"
+key = "s"
+label = "Query OS (SQL)"
+cmd = "s"
+
+[[item]]
+group = "Results"
+key = "l"
+label = "Findings"
+cmd = "l"
+
+[[item]]
+group = "Results"
+key = "c"
+label = "Compare scans"
+cmd = "c"
+
+[[item]]
+group = "Results"
+key = "d"
+label = "Offline data"
+cmd = "d"
+
+[[item]]
+group = "Results"
+key = "h"
+label = "Scanner health"
+cmd = "h"
+
+[[item]]
+group = "Results"
+key = "v"
+label = "Privacy check"
+cmd = "v"
+

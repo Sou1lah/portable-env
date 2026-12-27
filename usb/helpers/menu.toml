@@ -1,0 +1,244 @@
+# Main menu. Each item opens in its own tmux window; hold keeps the output on screen.
+# Keys q and / are reserved. To apply edits: start.sh --wipe, then start again.
+title = "PORTABLE"
+theme = "cyberpunk"
+detach = true
+
+[[item]]
+group = "Work"
+key = "n"
+label = "Neovim"
+dir = "~/host"
+cmd = "nvim"
+
+[[item]]
+group = "Work"
+key = "o"
+label = "OpenCode AI"
+dir = "~/host"
+cmd = "netmode need OpenCode && opencode"
+
+[[item]]
+group = "Work"
+key = "g"
+label = "Git repos"
+dir = "~/host"
+cmd = '''d="$(fd -H -t d -d 5 '^\.git$' "$HOME/host/" 2>/dev/null | sed 's:/\.git/*$::' | fzf --prompt 'repo> ')" && lazygit -p "$d"'''
+
+[[item]]
+group = "Work"
+key = "f"
+label = "Files"
+dir = "~/host"
+cmd = "yazi"
+
+[[item]]
+group = "Work"
+key = "z"
+label = "Shell"
+dir = "~/host"
+cmd = '''bash "$PORTABLE_RUNTIME/helpers/banner.sh"; bash "$PORTABLE_RUNTIME/helpers/shell.sh"; true'''
+
+[[item]]
+group = "Scan"
+key = "1"
+label = "System security"
+dir = "~/host"
+cmd = "supercheck system"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "2"
+label = "Secrets and keys"
+dir = "~/host"
+cmd = "supercheck secrets"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "3"
+label = "AI agent privacy"
+dir = "~/host"
+cmd = "supercheck agents"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "4"
+label = "Personal data"
+dir = "~/host"
+cmd = "supercheck personal"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "5"
+label = "Network"
+dir = "~/host"
+cmd = "supercheck net"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "6"
+label = "Malware"
+dir = "~/host"
+cmd = "supercheck malware"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "7"
+label = "Vulnerabilities"
+dir = "~/host"
+cmd = "supercheck vuln"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "8"
+label = "Residual traces"
+dir = "~/host"
+cmd = "supercheck traces"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "a"
+label = "OS database"
+dir = "~/host"
+cmd = "supercheck osdb"
+hold = true
+
+[[item]]
+group = "Scan"
+key = "p"
+label = "Another device"
+dir = "~/host"
+cmd = "supercheck netscan"
+hold = true
+
+[[item]]
+group = "Results"
+key = "9"
+label = "Complete check"
+dir = "~/host"
+cmd = "supercheck full"
+hold = true
+
+[[item]]
+group = "Results"
+key = "0"
+label = "Protection center"
+dir = "~/host"
+cmd = "supercheck protect"
+hold = true
+
+[[item]]
+group = "Results"
+key = "r"
+label = "Browse reports"
+dir = "~/host"
+cmd = "supercheck reports"
+
+[[item]]
+group = "Results"
+key = "s"
+label = "Query OS (SQL)"
+dir = "~/host"
+cmd = "supercheck sql"
+
+[[item]]
+group = "Results"
+key = "l"
+label = "Findings"
+dir = "~/host"
+cmd = "supercheck findings"
+hold = true
+
+[[item]]
+group = "Results"
+key = "y"
+label = "Scan history"
+dir = "~/host"
+cmd = "supercheck history"
+hold = true
+
+[[item]]
+group = "Results"
+key = "c"
+label = "Compare scans"
+dir = "~/host"
+cmd = "supercheck compare"
+hold = true
+
+[[item]]
+group = "Results"
+key = "d"
+label = "Offline data"
+dir = "~/host"
+cmd = "supercheck update"
+hold = true
+
+[[item]]
+group = "System"
+key = "b"
+label = "System monitor"
+dir = "~/host"
+cmd = "btop"
+
+[[item]]
+group = "System"
+key = "t"
+label = "Bundled tools"
+dir = "~/host"
+cmd = '''bash "$PORTABLE_RUNTIME/helpers/tools.sh"'''
+hold = true
+
+[[item]]
+group = "System"
+key = "k"
+label = "Scanner health"
+dir = "~/host"
+cmd = "supercheck health"
+hold = true
+
+[[item]]
+group = "System"
+key = "j"
+label = "Privacy check"
+dir = "~/host"
+cmd = "supercheck privacy"
+hold = true
+
+[[item]]
+group = "System"
+key = "h"
+label = "Help"
+dir = "~/host"
+cmd = '''bash "$PORTABLE_RUNTIME/helpers/help.sh"'''
+hold = true
+
+[[item]]
+group = "Session"
+key = "i"
+label = "Online / offline"
+dir = "~/host"
+cmd = "netmode toggle"
+
+[[item]]
+group = "Session"
+key = "v"
+label = "Save to vault"
+dir = "~/host"
+cmd = '''bash "$PORTABLE_USB/sync.sh"'''
+hold = true
+
+[[item]]
+group = "Session"
+key = "x"
+label = "Wipe and exit"
+dir = "~/host"
+cmd = "tmux kill-server"
+confirm = true

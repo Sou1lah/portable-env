@@ -1,0 +1,721 @@
+#!/usr/bin/env bash
+# PC diagnostics & security toolkit with per-host SQLite history.
+set -uo pipefail
+
+SEC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib.sh
+source "$SEC_DIR/lib.sh"
+
+R="${PORTABLE_RUNTIME:?Run supercheck inside a portable session (start.sh)}"
+USB="${PORTABLE_USB:?USB path unknown}"
+SQLITE="$R/bin/sqlite3"
+[ -x "$SQLITE" ] || SQLITE="$(command -v sqlite3 || true)"
+if [ -z "${SQLITE:-}" ]; then echo "sqlite3 not available"; exit 1; fi
+
+PRIV="$R/private"
+HOSTKEY="$( { cat /etc/machine-id 2>/dev/null || true; cat /var/lib/dbus/machine-id 2>/dev/null || true; cat /sys/class/dmi/id/product_uuid 2>/dev/null || true; } | tr -d '\n' | sed 's/^$/unknown/' | hash_str | cut -c1-16)"
+HOSTNAME_LBL="$(hostname 2>/dev/null || uname -n)"
+HOST_DIR="$PRIV/hostdb/hosts/$HOSTKEY"
+DB="$HOST_DIR/state.db"
+REPORT_DIR="$HOST_DIR/reports"
+ALL_MODULES=(sysinfo osdb audit secrets agents personal net malware vuln traces)
+MODULES_JSON="$(printf '"%s",' "${ALL_MODULES[@]}")"; MODULES_JSON="[${MODULES_JSON%,}]"
+# Programs each scan cannot do its whole job without
+needs() {
+  case "$1" in
+    osdb) echo "osqueryi sqlite3" ;; audit) echo "" ;; secrets) echo "gitleaks fd git ssh-keygen sqlite3" ;; agents) echo "gitleaks sqlite3" ;;
+    personal) echo "fd sqlite3" ;; net) echo "ip ss" ;; netscan) echo nmap ;; traces) echo "fd lsblk" ;; vuln) echo trivy ;;
+  esac
+}
+SC_CANCEL=0; SC_GONE=0; SAVE_SAID=""
+DB_DIR="$USB/security/databases"
+mkdir -p "$HOST_DIR" "$REPORT_DIR" "$DB_DIR" "$PRIV/history" "$PRIV/notes"
+chmod 700 "$PRIV" "$HOST_DIR" 2>/dev/null || true
+
+now_utc() { date -u +%FT%TZ; }
+esql() { printf '%s' "$1" | sed "s/'/''/g"; }
+# Scans may run side by side in several windows, so wait for the database instead of failing.
+sq() { "$SQLITE" -cmd '.timeout 15000' -noheader "$DB" "$1"; }
+sqv() { "$SQLITE" -cmd '.timeout 15000' "$DB" "$1"; }
+
+init_db() {
+  sqv "
+  PRAGMA journal_mode=WAL;
+  CREATE TABLE IF NOT EXISTS hosts (
+    hostkey TEXT PRIMARY KEY, hostname TEXT, os TEXT, kernel TEXT, arch TEXT,
+    first_seen TEXT, last_seen TEXT
+  );
+  CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, hostkey TEXT, module TEXT,
+    started_at TEXT, finished_at TEXT, status TEXT,
+    findings_total INTEGER DEFAULT 0, findings_new INTEGER DEFAULT 0,
+    findings_known INTEGER DEFAULT 0, findings_fixed INTEGER DEFAULT 0,
+    report_path TEXT, summary TEXT
+  );
+  CREATE TABLE IF NOT EXISTS findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, hostkey TEXT, fingerprint TEXT, module TEXT,
+    severity TEXT, title TEXT, detail TEXT, status TEXT DEFAULT 'new',
+    first_seen TEXT, last_seen TEXT, run_id INTEGER, ignored INTEGER DEFAULT 0,
+    UNIQUE(hostkey, fingerprint)
+  );
+  CREATE TABLE IF NOT EXISTS inventory (
+    hostkey TEXT, module TEXT, key TEXT, value TEXT, updated_at TEXT,
+    PRIMARY KEY(hostkey, module, key)
+  );
+  CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, hostkey TEXT, created_at TEXT, note TEXT
+  );
+  CREATE TABLE IF NOT EXISTS report_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, hostkey TEXT, path TEXT,
+    created_at TEXT, kind TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_findings_host ON findings(hostkey, module, status);
+  CREATE INDEX IF NOT EXISTS idx_runs_host ON runs(hostkey, id);
+  " >/dev/null
+  # scope: empty for a normal scan, otherwise the folder or target. gaps: what was not checked.
+  # run_findings: what each scan saw, for "compare". run_marks: scans that recorded it, also when empty.
+  sqv "CREATE TABLE IF NOT EXISTS run_findings (run_id INTEGER, fingerprint TEXT, severity TEXT, PRIMARY KEY(run_id, fingerprint));
+       CREATE TABLE IF NOT EXISTS run_marks (run_id INTEGER PRIMARY KEY);
+       CREATE TABLE IF NOT EXISTS actions (id INTEGER PRIMARY KEY AUTOINCREMENT, hostkey TEXT, at TEXT, action TEXT, target TEXT, before TEXT, after TEXT, result TEXT);"
+  local col
+  for col in confidence why note; do
+    [ "$(sq "SELECT COUNT(*) FROM pragma_table_info('findings') WHERE name='$col';")" = 1 ] || sqv "ALTER TABLE findings ADD COLUMN $col TEXT DEFAULT '';"
+  done
+  for col in scope gaps; do
+    [ "$(sq "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name='$col';")" = 1 ] || sqv "ALTER TABLE runs ADD COLUMN $col TEXT DEFAULT '';"
+  done
+  local osname kernel arch now
+  osname="$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-Linux}")"
+  kernel="$(uname -r)"; arch="$(uname -m)"; now="$(now_utc)"
+  sqv "INSERT INTO hosts(hostkey,hostname,os,kernel,arch,first_seen,last_seen)
+       VALUES('$(esql "$HOSTKEY")','$(esql "$HOSTNAME_LBL")','$(esql "$osname")','$(esql "$kernel")','$(esql "$arch")','$now','$now')
+       ON CONFLICT(hostkey) DO UPDATE SET hostname=excluded.hostname, os=excluded.os, kernel=excluded.kernel, arch=excluded.arch, last_seen=excluded.last_seen;"
+}
+
+C_RED=$'\033[31m'; C_YEL=$'\033[33m'; C_BLU=$'\033[34m'; C_GRN=$'\033[32m'; C_DIM=$'\033[2m'; C_BLD=$'\033[1m'; C_RST=$'\033[0m'
+[ -t 1 ] || { C_RED=""; C_YEL=""; C_BLU=""; C_GRN=""; C_DIM=""; C_BLD=""; C_RST=""; }
+
+sev_color() {
+  case "$1" in
+    critical|high) printf '%s' "$C_RED" ;;
+    medium) printf '%s' "$C_YEL" ;;
+    low) printf '%s' "$C_BLU" ;;
+    info|ok) printf '%s' "$C_GRN" ;;
+    *) printf '%s' "$C_DIM" ;;
+  esac
+}
+
+# One row per scan: how its newest normal run ended. Scans of one folder or target do not count.
+coverage_sql() {
+  cat <<SQL
+SELECT m.value AS module,
+  CASE WHEN r.id IS NULL THEN 'not run' WHEN r.status = 'ok' THEN 'unknown' WHEN r.status = 'error' THEN 'failed' ELSE r.status END AS status,
+  COALESCE(substr(r.finished_at, 1, 16), '') AS finished_at,
+  CASE WHEN r.status = 'ok' THEN 'an older scan that did not record whether it was complete' ELSE COALESCE(r.gaps, '') END AS why
+FROM json_each('$MODULES_JSON') m LEFT JOIN runs r ON r.id =
+  (SELECT MAX(id) FROM runs WHERE hostkey = '$(esql "$HOSTKEY")' AND module = m.value AND COALESCE(scope, '') = '')
+ORDER BY m.key
+SQL
+}
+print_coverage() {
+  local bad
+  bad="$(sq "SELECT '  '||printf('%-10s', status)||' '||module||CASE why WHEN '' THEN '' ELSE ': '||why END FROM ($(coverage_sql)) WHERE status <> 'completed';")"
+  if [ -z "$bad" ]; then echo "${C_GRN}Coverage: every scan completed on this PC.${C_RST}"; return; fi
+  echo "${C_YEL}${C_BLD}INCOMPLETE ASSESSMENT${C_RST}${C_YEL}: these scans of this PC did not complete${C_RST}"
+  printf '%s\n' "$bad"
+}
+
+# Save to the USB after every scan. save_results quiet: only speak when something is wrong.
+save_results() {
+  local out rc=0
+  out="$(bash "$R/helpers/autosave.sh" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ] && [ "${1:-}" = quiet ]; then return 0; fi
+  [ "$rc" = 0 ] || [ "$out" != "$SAVE_SAID" ] || return 0
+  SAVE_SAID="$out"
+  if [ "$rc" = 0 ]; then echo "${C_GRN}$out${C_RST}"; else echo "${C_RED}$out${C_RST}"; fi
+}
+
+# run_module <module-name> [args...]
+run_module() {
+  local mod="$1"; shift
+  local script="$SEC_DIR/modules/$mod.sh"
+  if [ ! -f "$script" ]; then echo "Unknown module: $mod"; return 1; fi
+  local started finished rc findf invf outlog seenfp skipf fixf gapf tool run_id scope="$*" status_txt gaps t0=$SECONDS
+  case "$scope" in --online|--offline|--root) scope="" ;; esac
+  started="$(now_utc)"
+  findf="$R/tmp/sc_find_${mod}_$$.tsv"; invf="$R/tmp/sc_inv_${mod}_$$.tsv"; outlog="$R/tmp/sc_out_${mod}_$$.log"
+  skipf="$R/tmp/sc_skip_${mod}_$$.txt"; fixf="$R/tmp/sc_fix_${mod}_$$.tsv"; gapf="$R/tmp/sc_gap_${mod}_$$.txt"
+  : > "$findf"; : > "$invf"; : > "$skipf"; : > "$fixf"; : > "$gapf"
+  for tool in $(needs "$mod"); do
+    command -v "$tool" >/dev/null 2>&1 || { echo "$tool is missing" >> "$gapf"; echo >> "$skipf"; }
+  done
+  : > "$R/tmp/scan.$$"  # cleanup.sh waits for this
+  # The row exists from the start and is updated at the end, so nothing can be recorded twice.
+  run_id="$(sq "INSERT INTO runs(hostkey,module,started_at,status,scope) VALUES('$(esql "$HOSTKEY")','$(esql "$mod")','$started','running','$(esql "$(printf '%s' "$scope" | sc_redact)")'); SELECT last_insert_rowid();" | tail -n1)"
+  trap 'SC_CANCEL=1' INT TERM
+  trap 'SC_CANCEL=1; SC_GONE=1' HUP
+  echo "${C_BLD}▶ ${mod}${C_RST} ${C_DIM}${SC_STEP:-}started $(date +%T), Ctrl-C stops it${C_RST}"
+  (
+    export SC_FINDINGS="$findf" SC_INVENTORY="$invf" SC_SKIPPED="$skipf" SC_FIXES="$fixf" SC_GAPS="$gapf" SC_MODULE="$mod"
+    export SC_USB="$USB" SC_RUNTIME="$R" SC_HOSTKEY="$HOSTKEY" SC_DB_DIR="$DB_DIR" SC_PRIVATE="$PRIV"
+    bash "$script" "$@"
+  ) 2>&1 | tee -i "$outlog"
+  rc=${PIPESTATUS[0]}
+  # Storing the results must not be cut short
+  trap '' INT TERM HUP
+  finished="$(now_utc)"
+
+  if [ "$SC_CANCEL" = 1 ] || [ "$rc" = 130 ]; then SC_CANCEL=1; status_txt=cancelled; echo "stopped before the end" >> "$gapf"
+  elif [ "$rc" = 3 ]; then status_txt=skipped
+  elif [ "$rc" -ne 0 ]; then status_txt=failed; echo "it ended with error $rc" >> "$gapf"
+  elif [ -s "$gapf" ]; then status_txt=partial
+  else status_txt=completed; fi
+  gaps="$(awk 'NF && !seen[$0]++' "$gapf" | sc_redact | paste -sd ';' | sed 's/;/; /g' | cut -c1-900)"
+
+  if [ "$status_txt" = failed ]; then
+    printf '  %smodule exited with code %s%s\n' "$C_RED" "$rc" "$C_RST"
+  fi
+
+  local total new known fixed
+  total=0; new=0; known=0; fixed=0
+  seenfp="$R/tmp/sc_seen_${mod}_$$.txt"; : > "$seenfp"
+
+  while IFS=$'\t' read -r sev title detail; do
+    [ -n "${sev:-}" ] || continue
+    local fp existing status ignored rec
+    fp="$(printf '%s|%s' "$mod" "$title" | hash_str | cut -c1-24)"
+    if grep -qxF "$fp" "$seenfp" 2>/dev/null; then continue; fi
+    echo "$fp" >> "$seenfp"
+    total=$((total + 1))
+    status="new"; ignored="0"
+    rec="$(sq "SELECT status, ignored FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND fingerprint='$fp';")"
+    if [ -n "$rec" ]; then
+      status="${rec%%|*}"; ignored="${rec##*|}"
+      if [ "$ignored" = "1" ]; then
+        sqv "UPDATE findings SET last_seen='$finished', run_id=(SELECT COALESCE(MAX(id),0) FROM runs) WHERE hostkey='$(esql "$HOSTKEY")' AND fingerprint='$fp';"
+      else
+        # It was gone and came back
+        if [ "$status" = fixed ]; then status=reopened; elif [ "$status" != reopened ]; then status=known; fi
+        sqv "UPDATE findings SET status='$status', last_seen='$finished', severity='$(esql "$sev")', detail='$(esql "${detail:-}")' WHERE hostkey='$(esql "$HOSTKEY")' AND fingerprint='$fp';"
+        known=$((known + 1))
+      fi
+    else
+      sqv "INSERT INTO findings(hostkey,fingerprint,module,severity,title,detail,status,first_seen,last_seen,run_id,ignored)
+           VALUES('$(esql "$HOSTKEY")','$fp','$(esql "$mod")','$(esql "$sev")','$(esql "$title")','$(esql "${detail:-}")','new','$finished','$finished',(SELECT COALESCE(MAX(id),0)+1 FROM runs),0);"
+      new=$((new + 1))
+    fi
+    # print condensed finding
+    local col; col="$(sev_color "$sev")"
+    local tshow="${title}"; [ "${#tshow}" -gt 100 ] && tshow="${tshow:0:97}..."
+    printf '  %s%-8s%s %s\n' "$col" "[$sev]" "$C_RST" "$tshow"
+    if [ -n "${detail:-}" ] && [ "$sev" != "info" ]; then
+      local dshow="$detail"; [ "${#dshow}" -gt 180 ] && dshow="${dshow:0:177}..."
+      printf '  %s%s%s\n' "$C_DIM" "$dshow" "$C_RST"
+    fi
+  done < <(sc_redact < "$findf")
+
+  # mark disappeared findings of this module as fixed
+  # (only for a normal scan that ran to its end: another folder says nothing about these)
+  if [ "$rc" -eq 0 ] && [ "$SC_CANCEL" = 0 ] && [ -z "$scope" ]; then
+    local oldfp oldtitle prefix
+    while IFS='|' read -r oldfp oldtitle; do
+      [ -n "$oldfp" ] || continue
+      while IFS= read -r prefix; do
+        case "$oldtitle" in "$prefix"*) continue 2 ;; esac
+      done < "$skipf"
+      if ! grep -qxF "$oldfp" "$seenfp" 2>/dev/null; then
+        sqv "UPDATE findings SET status='fixed', last_seen='$finished' WHERE hostkey='$(esql "$HOSTKEY")' AND fingerprint='$oldfp' AND ignored=0;"
+        fixed=$((fixed + 1))
+      fi
+    done < <(sq "SELECT fingerprint, title FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND module='$(esql "$mod")' AND status IN ('new','known','reopened') AND ignored=0;")
+  fi
+
+  # inventory upsert
+  local ikey ival
+  while IFS=$'\t' read -r ikey ival; do
+    [ -n "${ikey:-}" ] || continue
+    sqv "INSERT INTO inventory(hostkey,module,key,value,updated_at) VALUES('$(esql "$HOSTKEY")','$(esql "$mod")','$(esql "$ikey")','$(esql "${ival:-}")','$finished')
+         ON CONFLICT(hostkey,module,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at;"
+  done < <(sc_redact < "$invf")
+
+  # insert run record
+  local summary
+  summary="$(tail -n 1 "$outlog" | sc_redact | tr '\t' ' ' | cut -c1-300)"
+  sqv "UPDATE runs SET finished_at='$finished', status='$status_txt', gaps='$(esql "$gaps")', findings_total=$total, findings_new=$new,
+       findings_known=$known, findings_fixed=$fixed, summary='$(esql "$summary")' WHERE id=$run_id;"
+  # attach this run id to every finding seen in this run
+  if [ -f "$seenfp" ]; then
+    while IFS= read -r sfp; do
+      [ -n "$sfp" ] || continue
+      sqv "UPDATE findings SET run_id=$run_id WHERE hostkey='$(esql "$HOSTKEY")' AND fingerprint='$sfp';"
+    done < "$seenfp"
+  fi
+  sqv "INSERT INTO run_marks VALUES($run_id); INSERT OR IGNORE INTO run_findings SELECT run_id, fingerprint, severity FROM findings WHERE hostkey='$HOSTKEY' AND run_id=$run_id;"
+  # Why it matters and how sure we are, from why.tsv: the first pattern that fits
+  "$SQLITE" -cmd '.timeout 15000' "$DB" <<SQL >/dev/null
+CREATE TEMP TABLE w(pattern, confidence, why);
+.mode tabs
+.import --skip 1 --schema temp "$SEC_DIR/why.tsv" w
+UPDATE findings SET why = COALESCE((SELECT why FROM w WHERE title GLOB pattern ORDER BY w.rowid LIMIT 1), ''),
+  confidence = CASE WHEN severity = 'info' THEN 'high' ELSE COALESCE((SELECT confidence FROM w WHERE title GLOB pattern ORDER BY w.rowid LIMIT 1), 'medium') END
+  WHERE hostkey = '$HOSTKEY' AND run_id = $run_id;
+SQL
+  # store raw log next to reports
+  sc_redact < "$outlog" > "$REPORT_DIR/last-${mod}.log"
+  # permissions the protection center can offer to tighten
+  if [ "$rc" -eq 0 ] && [ "$SC_CANCEL" = 0 ] && [ -z "$scope" ]; then cp "$fixf" "$HOST_DIR/fixes-$mod.tsv"; fi
+  rm -f "$findf" "$invf" "$outlog" "$seenfp" "$skipf" "$fixf" "$gapf"
+  local mark="$C_GRN✓"; [ "$status_txt" = completed ] || mark="$C_YEL!"
+  printf '  %s %s: %s%s, %s findings · %snew%s %s · %sknown%s %s · %sfixed%s %s · %ss\n' "$mark" "$mod" "$status_txt" "$C_RST" "$total" "$C_BLD" "$C_RST" "$new" "$C_DIM" "$C_RST" "$known" "$C_DIM" "$C_RST" "$fixed" "$((SECONDS - t0))"
+  [ -z "$gaps" ] || printf '    not checked: %s\n' "$gaps"
+  LAST_RUN_ID="$run_id"
+  SC_TOTAL=$((SC_TOTAL + total)); SC_NEW=$((SC_NEW + new)); SC_KNOWN=$((SC_KNOWN + known)); SC_FIXED=$((SC_FIXED + fixed))
+  save_results quiet
+  rm -f "$R/tmp/scan.$$"
+  [ "$SC_GONE" = 0 ] || exit 129
+  trap - INT TERM HUP
+}
+
+html_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+json_query() {
+  local out
+  out="$("$SQLITE" -json "$DB" "$1" 2>/dev/null)"
+  printf '%s' "${out:-[]}"
+}
+
+gen_report() {
+  local kind="${1:-report}" stamp rpt_html rpt_json hostname_os
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  rpt_html="$REPORT_DIR/${stamp}-${HOSTNAME_LBL}.html"
+  rpt_json="$REPORT_DIR/${stamp}-${HOSTNAME_LBL}.json"
+  hostname_os="$(sq "SELECT hostname||' · '||os||' · '||kernel||' · '||arch FROM hosts WHERE hostkey='$(esql "$HOSTKEY")';")"
+
+  cat > "$rpt_html" <<EOF
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>supercheck — ${HOSTNAME_LBL}</title>
+<style>
+:root{--bg:#1d2021;--panel:#282828;--ink:#ebdbb2;--dim:#a89984;--line:#3c3836;--acc:#fabd2f;--red:#fb4934;--yel:#d79921;--blu:#83a598;--grn:#b8bb26}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+main{max-width:1100px;margin:0 auto;padding:32px 20px}h1{color:var(--acc);font-size:26px;margin:0 0 4px}h2{margin-top:34px;color:var(--acc);border-bottom:1px solid var(--line);padding-bottom:6px}
+.sub{color:var(--dim);margin:0 0 24px} .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:18px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}.card b{display:block;font-size:24px;color:var(--ink)}.card span{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.08em}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-top:10px}
+th,td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--dim);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+tr:last-child td{border-bottom:none}.pill{padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;white-space:nowrap}
+.critical,.high{background:var(--red);color:#1d2021}.medium{background:var(--yel);color:#1d2021}.low{background:var(--blu);color:#1d2021}.info,.ok{background:var(--grn);color:#1d2021}
+.new{color:var(--acc);font-weight:700}.known{color:var(--dim)}.fixed{color:var(--grn)}.ignored{color:#665c54;text-decoration:line-through}
+code{background:#1d2021;padding:1px 5px;border-radius:4px}.cover{background:var(--red);color:#1d2021;border-radius:10px;padding:14px}.cover.done{background:var(--grn)}
+article{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:4px 16px;margin:12px 0;overflow-wrap:anywhere}dt{color:var(--dim);font-size:12px;text-transform:uppercase;letter-spacing:.06em}dd{margin:0 0 8px}pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;overflow-x:auto}
+.note{color:var(--dim);font-size:13px;margin-top:8px}
+</style></head><body><main>
+<h1>supercheck report</h1>
+<p class="sub">$(printf '%s' "$hostname_os" | html_escape) · hostkey <code>${HOSTKEY}</code> · generated ${stamp}</p>
+EOF
+
+  local open_cnt new_cnt high_cnt fixed_cnt latest_run
+  open_cnt="$(sq "SELECT COUNT(*) FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND status IN ('new','known','reopened') AND ignored=0;")"
+  new_cnt="$(sq "SELECT COUNT(*) FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND status='new' AND ignored=0;")"
+  high_cnt="$(sq "SELECT COUNT(*) FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND status IN ('new','known','reopened') AND ignored=0 AND severity IN ('critical','high');")"
+  fixed_cnt="$(sq "SELECT COUNT(*) FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND status='fixed';")"
+  latest_run="$(sq "SELECT COALESCE(MAX(id),0) FROM runs WHERE hostkey='$(esql "$HOSTKEY")';")"
+
+  local missing
+  missing="$(sq "SELECT COUNT(*) FROM ($(coverage_sql)) WHERE status <> 'completed';")"
+  if [ "$missing" = 0 ]; then
+    echo '<div class="cover done"><b>Every scan completed.</b> Each one only covers what it can detect.</div>' >> "$rpt_html"
+  else
+    echo "<div class=\"cover\"><b>INCOMPLETE ASSESSMENT.</b> $missing of ${#ALL_MODULES[@]} scans did not complete, so problems may be missing from this report.</div>" >> "$rpt_html"
+  fi
+  {
+    echo '<h2>Scan coverage</h2><table><thead><tr><th>scan</th><th>result</th><th>last run (UTC)</th><th>not checked</th></tr></thead><tbody>'
+    sq "SELECT '<tr><td>'||module||'</td><td class=\"'||CASE status WHEN 'completed' THEN 'fixed' ELSE 'new' END||'\">'||status||'</td><td>'||replace(finished_at,'T',' ')||'</td><td>'||replace(replace(why,'&','&amp;'),'<','&lt;')||'</td></tr>' FROM ($(coverage_sql));"
+    echo '</tbody></table>'
+  } >> "$rpt_html"
+
+  cat >> "$rpt_html" <<EOF
+<div class="cards">
+  <div class="card"><b>${open_cnt}</b><span>open findings</span></div>
+  <div class="card"><b>${new_cnt}</b><span>new this session</span></div>
+  <div class="card"><b>${high_cnt}</b><span>high / critical</span></div>
+  <div class="card"><b>${fixed_cnt}</b><span>fixed / gone</span></div>
+  <div class="card"><b>${latest_run}</b><span>latest run id</span></div>
+</div>
+<h2>Open findings</h2>
+EOF
+  # shellcheck disable=SC2016
+  sq "SELECT '<article><p><span class=\"pill '||severity||'\">'||severity||'</span> <b>'||t||'</b></p><dl><dt>Where and what was seen</dt><dd>'||d||'</dd>'
+        ||CASE WHEN COALESCE(why,'')='' THEN '' ELSE '<dt>Why it matters</dt><dd>'||why||'</dd>' END
+        ||'<dt>How sure</dt><dd>'||COALESCE(NULLIF(confidence,''),'medium')||'</dd>'||CASE fix WHEN '' THEN '' ELSE '<dt>What to do</dt><dd>'||fix||'</dd>' END
+        ||'</dl><p class=\"note\">'||module||', '||status||', first seen '||substr(first_seen,1,10)||', last seen '||substr(last_seen,1,10)||', number '||id||'</p></article>'
+      FROM (SELECT *, replace(replace(title,'&','&amp;'),'<','&lt;') AS t,
+          replace(replace(CASE WHEN instr(detail,'Fix: ')>0 THEN substr(detail,1,instr(detail,'Fix: ')-1) ELSE detail END,'&','&amp;'),'<','&lt;') AS d,
+          replace(replace(CASE WHEN instr(detail,'Fix: ')>0 THEN substr(detail,instr(detail,'Fix: ')+5) ELSE '' END,'&','&amp;'),'<','&lt;') AS fix
+        FROM findings WHERE hostkey='$HOSTKEY' AND ignored=0 AND status IN ('new','known','reopened'))
+      ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, module, id;" >> "$rpt_html"
+  {
+    if [ -s "$HOST_DIR/agents-map.txt" ]; then echo '<h2>What your AI agents can reach</h2><pre>'; html_escape < "$HOST_DIR/agents-map.txt"; echo '</pre>'; fi
+    echo '<h2>Changes since the scan before</h2><pre>'; C_BLD="" C_RST="" C_YEL="" C_DIM="" compare_scans | html_escape; echo '</pre>'
+  } >> "$rpt_html"
+
+  cat >> "$rpt_html" <<EOF
+<h2>Run history (this host)</h2>
+<table><thead><tr><th>#</th><th>module</th><th>when (UTC)</th><th>status</th><th>total</th><th>new</th><th>known</th><th>fixed</th><th>summary</th></tr></thead><tbody>
+EOF
+
+  sq "SELECT '<tr><td>'||r.id||'</td><td>'||r.module||'</td><td>'||substr(r.finished_at,1,19)||'</td><td>'||r.status||'</td><td>'||r.findings_total||'</td><td>'||r.findings_new||'</td><td>'||r.findings_known||'</td><td>'||r.findings_fixed||'</td><td>'||replace(replace(COALESCE(r.summary,''),'&','&amp;'),'<','&lt;')||'</td></tr>'
+      FROM runs r WHERE r.hostkey='$(esql "$HOSTKEY")' ORDER BY r.id DESC LIMIT 40;" >> "$rpt_html"
+
+  cat >> "$rpt_html" <<EOF
+</tbody></table>
+<h2>Inventory</h2>
+<table><thead><tr><th>module</th><th>key</th><th>value</th><th>updated (UTC)</th></tr></thead><tbody>
+EOF
+
+  sq "SELECT '<tr><td>'||module||'</td><td>'||replace(key,'&','&amp;')||'</td><td>'||replace(replace(COALESCE(value,''),'&','&amp;'),'<','&lt;')||'</td><td>'||substr(updated_at,1,19)||'</td></tr>'
+      FROM inventory WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY module,key;" >> "$rpt_html"
+
+  cat >> "$rpt_html" <<EOF
+</tbody></table>
+<h2>Notes</h2>
+<table><thead><tr><th>when (UTC)</th><th>note</th></tr></thead><tbody>
+EOF
+
+  sq "SELECT '<tr><td>'||substr(created_at,1,19)||'</td><td>'||replace(replace(note,'&','&amp;'),'<','&lt;')||'</td></tr>' FROM notes WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id DESC LIMIT 50;" >> "$rpt_html"
+
+  cat >> "$rpt_html" <<EOF
+</tbody></table>
+<p class="note">Generated by supercheck · per-host database is stored encrypted in your portable vault · ${HOSTNAME_LBL}</p>
+</main></body></html>
+EOF
+
+  # JSON export
+  {
+    printf '{\n'
+    printf '  "generated_at": "%s",\n' "$(now_utc)"
+    printf '  "hostkey": "%s",\n' "$HOSTKEY"
+    printf '  "host": '
+    json_query "SELECT * FROM hosts WHERE hostkey='$(esql "$HOSTKEY")';" | tr -d '\n'
+    printf ',\n  "complete": %s' "$([ "$missing" = 0 ] && echo true || echo false)"
+    printf ',\n  "coverage": '
+    json_query "$(coverage_sql);" | tr -d '\n'
+    printf ',\n  "runs": '
+    json_query "SELECT * FROM runs WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id DESC LIMIT 100;" | tr -d '\n'
+    printf ',\n  "findings": '
+    json_query "SELECT id,module,severity,confidence,title,detail,why,status,ignored,note,first_seen,last_seen FROM findings WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id;" | tr -d '\n'
+    printf ',\n  "inventory": '
+    json_query "SELECT module,key,value,updated_at FROM inventory WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY module,key;" | tr -d '\n'
+    printf ',\n  "agent_map": '
+    json_query "SELECT CAST(readfile('$(esql "$HOST_DIR/agents-map.txt")') AS TEXT) AS map;" | tr -d '\n'
+    printf ',\n  "notes": '
+    json_query "SELECT id,created_at,note FROM notes WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id;" | tr -d '\n'
+    printf '\n}\n'
+  } > "$rpt_json"
+
+  sqv "INSERT INTO report_refs(run_id,hostkey,path,created_at,kind) VALUES(${LAST_RUN_ID:-0},'$(esql "$HOSTKEY")','$(esql "$rpt_html")','$(now_utc)','$kind');" 2>/dev/null || true
+  cp "$rpt_json" "$REPORT_DIR/latest.json" 2>/dev/null || true
+  cp "$rpt_html" "$REPORT_DIR/latest.html" 2>/dev/null || true
+  [ "$kind" = manual ] || print_coverage
+  printf '%sreport:%s %s\n      %s\n      read it in Neovim: menu, Browse reports (or: supercheck reports)\n' "$C_GRN" "$C_RST" "$rpt_html" "$rpt_json"
+  save_results
+}
+
+# Pick a saved report of any PC and read it in Neovim. Closing it returns to the list.
+browse_reports() {
+  local list row file page="$R/tmp/report.md"
+  list="$(
+    for file in "$PRIV"/hostdb/hosts/*/reports/[0-9]*.json; do
+      [ -f "$file" ] || continue
+      row="${file##*/}"; row="${row%.json}"
+      # name: YYYYmmdd-HHMMSS-hostname
+      printf '%s-%s-%s %s:%s  %s\t%s\n' "${row:0:4}" "${row:4:2}" "${row:6:2}" "${row:9:2}" "${row:11:2}" "${row:16}" "$file"
+    done | sort -r
+  )"
+  if [ -z "$list" ]; then echo "No reports yet. Run a scan first."; return 0; fi
+  if [ ! -t 0 ] || ! command -v fzf >/dev/null 2>&1; then printf '%s\n' "$list"; return 0; fi
+  while row="$(printf '%s\n' "$list" | fzf --delimiter '\t' --with-nth 1 --layout reverse --prompt 'report> ' \
+      --header $'Enter: open in Neovim, q closes it\nType: filter by PC or date   Esc: back' \
+      --preview "bash '$SEC_DIR/report-md.sh' {2} | bat -l md --style plain --color always" --preview-window 'right,65%,wrap')"; do
+    bash "$SEC_DIR/report-md.sh" "${row##*$'\t'}" > "$page" || { echo "Could not read that report."; return 1; }
+    # --clean: the full setup installs plugins on first start, which is slow and needs internet.
+    nvim --clean -R -c 'set wrap linebreak conceallevel=2 mouse=a termguicolors' -c 'nnoremap <buffer> <nowait> q <Cmd>qa!<CR>' "$page"
+  done
+  rm -f "$page"
+}
+
+# netscan [TARGET]: scan other devices, only after the user typed the target twice.
+netscan() {
+  local target="${1:-}" again o
+  [ -t 0 ] || { echo "netscan needs a terminal, because you have to confirm the target."; return 1; }
+  if [ -z "$target" ]; then
+    printf 'Which device or network? One address (192.168.1.10), a range up to /24 (192.168.1.0/24) or a name: '
+    read -r target || return 1
+  fi
+  if [[ "$target" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/(2[4-9]|3[0-2]))?$ ]]; then
+    for o in "${BASH_REMATCH[@]:1:4}"; do [ "$((10#$o))" -le 255 ] || { echo "Not a valid address: $target"; return 1; }; done
+  elif ! [[ "$target" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$ && "$target" =~ [A-Za-z] ]]; then
+    echo "Not a valid target. Give one address, one name, or a range no larger than /24."; return 1
+  fi
+  "$R/helpers/netmode" need "Scanning other devices" || return 1
+  echo "This connects to the 100 most common ports of: ${C_BLD}$target${C_RST}"
+  echo "Only scan devices you own or have permission to test. Others may see it as an attack."
+  printf 'Type the target again to confirm that you are authorized: '
+  read -r again || return 1
+  [ "$again" = "$target" ] || { echo "Not confirmed. Nothing was scanned."; return 1; }
+  export SC_AUTHORIZED="$target"
+  run_batch_one netscan "$target"
+}
+
+# sql [QUERY|NAME]: read the saved OS database of this PC.
+os_sql() {
+  local db="$HOST_DIR/os.db" q="$*"
+  [ -f "$db" ] || { echo "No OS database of this PC yet. Build it first: supercheck osdb"; return 1; }
+  case "$q" in
+    processes) q="SELECT pid, name, path, resident_size/1048576 AS mb FROM processes ORDER BY CAST(resident_size AS INTEGER) DESC LIMIT 25" ;;
+    users) q="SELECT username, uid, directory, shell FROM users WHERE CAST(uid AS INTEGER) >= 1000 OR uid = '0'" ;;
+    ports) q="SELECT DISTINCT l.port, l.address, l.protocol, p.name FROM listening_ports l LEFT JOIN processes p USING (pid) WHERE l.port <> '0' ORDER BY CAST(l.port AS INTEGER)" ;;
+    startup) q="SELECT name, type, status, path FROM startup_items ORDER BY name" ;;
+    software) q="$("$SQLITE" -readonly "$db" "SELECT group_concat('SELECT name, version FROM '||name, ' UNION ALL ')||' ORDER BY name' FROM sqlite_master WHERE name IN ('rpm_packages','deb_packages')")" ;;
+    "") echo "Ready-made: supercheck sql processes | users | ports | startup | software"
+      echo "Or type SQL here. .tables lists everything, .quit leaves." ;;
+  esac
+  if [ -n "$q" ]; then "$SQLITE" -safe -readonly -box "$db" "$q"; else "$SQLITE" -safe -readonly -box "$db"; fi
+}
+
+print_history() {
+  local hid="${SC_HOSTKEY:-$HOSTKEY}"
+  echo "${C_BLD}Historic runs for host ${HOSTNAME_LBL} (${HOSTKEY})${C_RST}"
+  "$SQLITE" -header -column "$DB" "SELECT id,module,substr(finished_at,1,19) AS finished,status,scope,total,new,known,fixed FROM (SELECT id,module,finished_at,status,scope,findings_total AS total,findings_new AS new,findings_known AS known,findings_fixed AS fixed FROM runs WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id DESC LIMIT 25) ORDER BY id DESC;" 2>/dev/null || \
+  sq "SELECT id||'  '||module||'  '||finished_at||'  '||status||'  total='||findings_total FROM runs WHERE hostkey='$(esql "$HOSTKEY")' ORDER BY id DESC LIMIT 25;"
+}
+
+print_findings() {
+  echo "${C_BLD}Findings for ${HOSTNAME_LBL}${C_RST}"
+  sq "SELECT id||'|'||severity||'|'||module||'|'||status||'|'||title FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND ignored=0 AND status IN ('new','known','reopened') ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, id;" | while IFS='|' read -r id sev mod status title; do
+    printf '%s%5s %-8s %-8s %-9s %s%s\n' "$(sev_color "$sev")" "$id" "[$sev]" "$mod" "$status" "$title" "$C_RST"
+  done
+  echo "${C_DIM}ignore a finding: supercheck ignore <id> · add note: supercheck note \"text\" · report: supercheck report${C_RST}"
+}
+
+cmd_ignore() {
+  local id="${1:-}"
+  case "$id" in ''|*[!0-9]*) echo "usage: supercheck ignore NUMBER [why it is a false alarm]"; return 1 ;; esac
+  shift
+  sqv "UPDATE findings SET status='ignored', ignored=1, note='$(esql "$(printf '%s' "$*" | sc_redact)")' WHERE id=$id AND hostkey='$(esql "$HOSTKEY")';"
+  echo "Finding $id marked ignored (kept in DB, hidden from open findings)."
+}
+cmd_unignore() {
+  local id="${1:-}"
+  case "$id" in ''|*[!0-9]*) echo "usage: supercheck unignore <finding-id>"; return 1 ;; esac
+  sqv "UPDATE findings SET status='known', ignored=0 WHERE id=$id AND hostkey='$(esql "$HOSTKEY")';"
+  echo "Finding $id un-ignored."
+}
+cmd_note() {
+  local text="$*"
+  [ -n "$text" ] || { echo "usage: supercheck note <text>"; return 1; }
+  sqv "INSERT INTO notes(hostkey,created_at,note) VALUES('$(esql "$HOSTKEY")','$(now_utc)','$(esql "$text")');"
+  echo "Note saved."
+}
+
+# One scan with arguments, then the report.
+run_batch_one() {
+  SC_TOTAL=0; SC_NEW=0; SC_KNOWN=0; SC_FIXED=0
+  run_module "$@"
+  SC_CANCEL=0
+  gen_report "$1"
+}
+
+run_batch() {
+  SC_TOTAL=0; SC_NEW=0; SC_KNOWN=0; SC_FIXED=0
+  local mods=("$@")
+  local i=0 SC_STEP
+  for m in "${mods[@]}"; do
+    i=$((i + 1)); SC_STEP="scan $i of ${#mods[@]}, "; run_module "$m"
+    if [ "$SC_CANCEL" = 1 ]; then echo "${C_YEL}Stopped. Not run: ${mods[*]:i}${C_RST}"; break; fi
+  done
+  SC_CANCEL=0
+  echo
+  printf '%sSummary:%s total %s · new %s · known %s · fixed %s\n' "$C_BLD" "$C_RST" "$SC_TOTAL" "$SC_NEW" "$SC_KNOWN" "$SC_FIXED"
+  gen_report "batch"
+}
+
+db_size() { du -sh "$1" 2>/dev/null | cut -f1 | grep . || echo "not installed"; }
+
+update_trivy() {
+  echo "▶ trivy database…"
+  trivy fs --download-db-only --cache-dir "$DB_DIR/trivy" && echo "  ✓ ready" || echo "  ⚠ download failed"
+}
+update_grype() {
+  echo "▶ grype database… (several minutes on a slow USB)"
+  # Unpacked on the USB: the runtime's temp folder is RAM and too small. grype empties it.
+  mkdir -p "$DB_DIR/grype-unpack"
+  TMPDIR="$DB_DIR/grype-unpack" GRYPE_DB_CACHE_DIR="$DB_DIR/grype" grype db update && echo "  ✓ ready" || echo "  ⚠ download failed"
+}
+
+# update [trivy|grype|remove|clamav]: databases for offline scans. Asks when run from a terminal.
+cmd_update() {
+  local what="${1:-}"
+  echo "${C_BLD}Offline databases${C_RST} (only needed to scan without internet)"
+  echo "  1  trivy   about 2 GB   now: $(db_size "$DB_DIR/trivy/db")"
+  echo "  2  grype   about 4 GB   now: $(db_size "$DB_DIR/grype/6")   optional second opinion"
+  echo "  3  remove both"
+  echo "  4  clamav  about 0.3 GB now: $(db_size "$DB_DIR/clamav")   needed by the malware scan"
+  if [ -z "$what" ] && [ -t 0 ]; then
+    printf 'Download or remove which? [number, Enter: nothing] '
+    read -r what
+  fi
+  case "${what:-none}" in 1|trivy|2|grype|4|clamav) "$R/helpers/netmode" need "Downloading a database" || return ;; esac
+  case "${what:-none}" in
+    1|trivy) update_trivy ;;
+    2|grype) update_grype ;;
+    3|remove)
+      trivy clean --vuln-db --cache-dir "$DB_DIR/trivy"
+      GRYPE_DB_CACHE_DIR="$DB_DIR/grype" grype db delete ;;
+    4|clamav)
+      mkdir -p "$DB_DIR/clamav"
+      echo "DatabaseMirror database.clamav.net" > "$R/tmp/freshclam.conf"
+      freshclam --config-file="$R/tmp/freshclam.conf" --datadir="$DB_DIR/clamav" --user="$(id -un)" --stdout && echo "  ✓ ready" || echo "  ⚠ download failed" ;;
+    *) echo "Nothing changed." ;;
+  esac
+}
+
+show_menu() {
+  cat <<EOF
+${C_BLD}supercheck${C_RST} — ${HOSTNAME_LBL} ${C_DIM}(${HOSTKEY})${C_RST}
+  ${C_BLD}1${C_RST} System security        ${C_BLD}6${C_RST} Malware
+  ${C_BLD}2${C_RST} Secrets & credentials  ${C_BLD}7${C_RST} Vulnerabilities
+  ${C_BLD}3${C_RST} AI agent privacy       ${C_BLD}8${C_RST} Residual traces
+  ${C_BLD}4${C_RST} Personal data          ${C_BLD}9${C_RST} Complete check
+  ${C_BLD}5${C_RST} Network exposure       ${C_BLD}0${C_RST} Protection center
+  ${C_BLD}o${C_RST} OS database            ${C_BLD}s${C_RST} Query OS (SQL)
+  ${C_BLD}p${C_RST} Scan another device    ${C_BLD}c${C_RST} Compare scans
+  ${C_BLD}h${C_RST} Scanner health         ${C_BLD}v${C_RST} Privacy check
+  ${C_BLD}r${C_RST} Browse reports  ${C_BLD}l${C_RST} Findings and history  ${C_BLD}d${C_RST} Offline data
+  ${C_BLD}q${C_RST} Quit
+EOF
+}
+
+have_neon_menu() { command -v portable-menu >/dev/null 2>&1 && [ -t 0 ] && [ -t 2 ]; }
+
+# Prints the choice; fails when the user quits.
+ask_choice() {
+  local ch open_q="FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND ignored=0 AND status IN ('new','known','reopened')"
+  if have_neon_menu; then
+    portable-menu --pick "$SEC_DIR/supercheck.toml" "HOST=$HOSTNAME_LBL" \
+      "OPEN=$(sq "SELECT COUNT(*) $open_q;")" \
+      "HIGH=$(sq "SELECT COUNT(*) $open_q AND severity IN ('critical','high');")" \
+      "RUNS=$(sq "SELECT COUNT(*) FROM runs WHERE hostkey='$(esql "$HOSTKEY")';")"
+  else
+    { echo; show_menu; printf 'choice> '; } >&2
+    IFS= read -r ch && printf '%s' "$ch"
+  fi
+}
+
+interactive_menu() {
+  local ch
+  while ch="$(ask_choice)"; do
+    case "$ch" in
+      1) run_batch sysinfo audit ;;
+      2) run_batch secrets ;;
+      3) run_batch agents ;;
+      4) run_batch personal ;;
+      5) run_batch net ;;
+      6) run_batch malware ;;
+      7) run_batch vuln ;;
+      8) run_batch traces ;;
+      9) run_batch "${ALL_MODULES[@]}" ;;
+      0) protect; save_results ;;
+      o) run_batch osdb ;;
+      s) os_sql ;;
+      p) netscan ;;
+      c) compare_scans ;;
+      h) scan_health ;;
+      v) privacy_check ;;
+      r) browse_reports; continue ;;
+      l) print_history; echo; print_findings; echo; print_coverage ;;
+      d) cmd_update ;;
+      q|Q|exit|quit) break ;;
+      "") continue ;;
+      *) echo "unknown choice" ;;
+    esac
+    if have_neon_menu; then printf '\n%spress Enter for the menu%s ' "$C_DIM" "$C_RST"; read -r _ || break; fi
+  done
+}
+
+usage() {
+  cat <<EOF
+supercheck — portable PC diagnostics & security toolkit
+
+usage: supercheck [command] [args]
+  (no args)          interactive menu
+  quick              fast run: sysinfo + audit + net
+  system             sysinfo + audit
+  full               every scan below
+  secrets [REPO]     logins, SSH keys, .env, shell history, code; REPO also checks its git history
+  agents             AI agent sessions, settings and MCP files
+  personal           private documents (by name), browsers, sharing
+  traces             trash, old backups, crash dumps, swap
+  osdb [--root]      the operating system as one SQLite database: programs, users, ports, startup, software
+  sql [QUERY]        look inside it: sql processes | users | ports | startup | software, or any SQL
+  netscan TARGET     open ports of another device; asks you to confirm that you are authorized
+  compare [first]    what changed since the scan before, or since the first one
+  health             what each scan can do on this PC
+  privacy            check PORTABLE itself: encryption, stored keys, what leaves this PC
+  map                what your AI agents can reach
+  actions            changes made by the protection center
+  coverage           which scans completed on this PC and which did not
+  protect            review fixes and apply them one at a time
+  undo               put the old file permissions back
+  vuln [--online|--offline] [path]   default: follows the netmode command
+  sysinfo|audit|vuln|net|malware   run one module (args passed, e.g. vuln [path])
+  report             generate HTML + JSON report for this host
+  reports            browse the reports of every PC in Neovim
+  history            list previous runs on this host
+  findings           list open findings
+  show <run_id>      findings recorded by a specific run
+  ignore <id> [why]  hide a false alarm; it stays hidden in later scans
+  unignore <id>      un-ignore a finding
+  note <text>        attach a note to this host
+  update [trivy|grype|remove|clamav]   manage the offline databases on the USB
+  version | --version
+EOF
+}
+
+# shellcheck source=extra.sh
+source "$SEC_DIR/extra.sh"
+init_db
+
+case "${1:-}" in
+  "") interactive_menu ;;
+  quick) run_batch sysinfo audit net ;;
+  full) run_batch "${ALL_MODULES[@]}" ;;
+  system) run_batch sysinfo audit ;;
+  protect) protect; save_results ;;
+  undo) undo_fixes; save_results ;;
+  sysinfo|osdb|audit|vuln|net|malware|secrets|agents|personal|traces) run_batch_one "$@" ;;
+  netscan) shift; netscan "$@" ;;
+  sql) shift; os_sql "$@" ;;
+  coverage) print_coverage ;;
+  compare) compare_scans "${2:-}" ;;
+  health) scan_health ;;
+  privacy) privacy_check ;;
+  map) cat "$HOST_DIR/agents-map.txt" 2>/dev/null || echo "Nothing yet. Run: supercheck agents" ;;
+  actions) print_actions ;;
+  report) SC_TOTAL=0; SC_NEW=0; SC_KNOWN=0; SC_FIXED=0; gen_report "manual" ;;
+  reports) browse_reports ;;
+  history|--history) print_history ;;
+  findings|list|--findings) print_findings ;;
+  show)
+    rid="${2:-}"
+    case "$rid" in ''|*[!0-9]*) echo "usage: supercheck show <run_id>"; exit 1 ;; esac
+    "$SQLITE" -header -column "$DB" "SELECT id,severity,module,status,title,detail FROM findings WHERE hostkey='$(esql "$HOSTKEY")' AND run_id=$rid;" 2>/dev/null || true
+    ;;
+  ignore) shift; cmd_ignore "$@" && save_results ;;
+  unignore) cmd_unignore "${2:-}" && save_results ;;
+  note) shift; cmd_note "$@" && save_results ;;
+  update|--update) cmd_update "${2:-}" ;;
+  version|--version) echo "supercheck 1.0 (portable-env)";;
+  -h|--help|help) usage ;;
+  *) echo "unknown command: $1"; usage; exit 1 ;;
+esac

@@ -1,0 +1,15 @@
+[user]
+	name = Wael
+	email = wael@localhost
+[init]
+	defaultBranch = main
+[core]
+	editor = nvim
+	pager = less -FRX
+[push]
+	autoSetupRemote = true
+[pull]
+	rebase = true
+[alias]
+	st = status
+	lg = log --oneline --graph --decorate --all

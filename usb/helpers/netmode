@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Session network mode. It steers supercheck and the menu; it does not block other programs.
+#   netmode                         show it
+#   netmode online|offline|toggle   change it, for this and every open window
+#   netmode need NAME               succeed when online, otherwise offer to switch
+set -uo pipefail
+R="${PORTABLE_RUNTIME:?Run this inside a portable session}"
+now="$(cat "$R/netmode" 2>/dev/null || echo offline)"
+
+# shortcut: IPv4 only, check /proc/net/ipv6_route too if you meet an IPv6-only network
+connected() { awk '$2 == "00000000" && $8 == "00000000" {ok = 1} END {exit !ok}' /proc/net/route 2>/dev/null; }
+
+switch() {
+  if [ "$1" = online ] && ! connected; then
+    echo "  This PC has no network connection. Connect it (Wi-Fi or cable) and try again. Still offline."
+    return 1
+  fi
+  echo "$1" > "$R/netmode"
+  now="$1"
+  echo "  Now $1."
+  # Restart the menu so its header shows the new mode.
+  if [ -S "$R/tmux.sock" ]; then "$R/bin/tmux" -S "$R/tmux.sock" respawn-window -k -t '=hub:menu' 2>/dev/null || true; fi
+}
+
+case "${1:-}" in
+  "") echo "$now" ;;
+  connected) connected ;;
+  online|offline) switch "$1" ;;
+  toggle) if [ "$now" = online ]; then switch offline; else switch online; fi ;;
+  need)
+    [ "$now" != online ] || exit 0
+    echo "  ${2:-This} needs internet, and this session is offline."
+    [ -t 0 ] || exit 1
+    printf '  Switch to online now? [y/N] '
+    read -r answer
+    [ "$answer" = y ] && switch online ;;
+  *) echo "usage: netmode [online|offline|toggle|need NAME]" >&2; exit 1 ;;
+esac

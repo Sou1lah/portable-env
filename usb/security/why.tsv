@@ -1,0 +1,66 @@
+pattern	confidence	why
+*check incomplete*	high	What was not checked may hide problems.
+*timed out*	high	What was not checked may hide problems.
+*failed (exit*	high	What was not checked may hide problems.
+Same key in several places*	high	If one of these places leaks, everything that uses this key is open, and replacing it breaks them all at once.
+*MCP * keeps a key*	high	Every program you run, and every backup or synced copy of this file, can read the key.
+*MCP * unencrypted*	high	Others on the network can read and change what the agent sends and receives.
+*MCP * downloads code*	high	If that package is ever taken over, its new code runs with your rights the next time the agent starts.
+*MCP * can reach all*	high	Text the agent reads (a web page, an issue) can trick it into reading and sending your private files.
+*MCP * can control*	high	Whoever tricks the agent gets administrator control of this PC.
+*MCP * others can change*	high	Another account on this PC could replace the program and run code as you.
+*MCP * temporary folder*	high	Any program could put its own file in that place and have it run as you.
+*MCP * without asking*	high	You do not see what it does before it happens.
+* can act without asking:*	medium	Text the agent reads can trick it into running commands, and nothing would stop it.
+*old sessions with possible keys*	medium	Nobody looks at old sessions any more, but anyone who gets the files still can.
+*other users can*	high	Other accounts on this PC can copy these files.
+Saved login:*	high	A program or person with access to your account can use this login without a password.
+SSH key without a passphrase*	high	A copy of the file is enough to log in to your servers.
+SSH key with weak*	high	Other accounts on this PC may copy the key.
+.env saved in git*	high	Everyone with the repository, now or later, has these values, also after you delete the file.
+.env readable*	high	Other accounts on this PC can read the values.
+.env files on this PC	high	They often hold keys. This is a list, not a problem by itself.
+Password inside a git address*	high	The password is plain text and shows up in logs and error messages.
+Files that look like saved passwords	low	If they do hold passwords, one copied file opens many accounts. Judged by file name only.
+Identity documents	low	Copies of identity papers are used for fraud. Judged by file name only.
+Financial documents	low	They help someone impersonate you. Judged by file name only.
+Medical documents	low	Very private, and hard to take back once leaked. Judged by file name only.
+*saved passwords*	high	Anyone at your unlocked PC can look at them.
+*payment cards*	high	Anyone at your unlocked PC can use them.
+*extensions that can read every site*	high	Such an extension sees everything you type and read, and its owner can change.
+Home folder open*	high	Other accounts can walk through your files.
+Folders shared*	medium	People on the same network may open them.
+Trash is not empty	high	You think these files are gone, but they are not.
+Old backups*	medium	Old copies keep data you may have deleted elsewhere.
+Crash dumps*	medium	They can hold passwords that were in memory.
+Swap is not*	high	Memory is written to disk and survives a shutdown.
+Deleted files may*	medium	Someone with the disk may bring them back.
+Disk is not encrypted	high	A stolen or repaired PC gives away all its files, whatever your login password is.
+Automatic login*	high	Whoever turns the PC on is you.
+Screen lock*	high	Whoever sits down at the PC is you.
+No active firewall*	low	Every listening program can be reached from the network. Without administrator rights a firewall may be missed.
+SSH permits root*	high	Attackers know this account name and only need its password.
+SSH password*	high	Passwords can be guessed from anywhere; keys cannot.
+Passwordless sudo*	high	Any program you run can become administrator.
+Non-root account with UID 0	high	It has full administrator rights under another name.
+World-writable*	high	Any program can change these system settings.
+/tmp lacks*	high	Users can delete or replace each others temporary files.
+SELinux *	high	A layer that contains broken-into programs is off or only watching.
+AppArmor dis*	high	A layer that contains broken-into programs is off.
+Risky service*	medium	This kind of service is a frequent target.
+Port * open to the network*	medium	More open ports are more ways in. A firewall may still block it.
+ClamAV detection*	medium	The file matches known malware. Single matches can be mistakes, so do not open it and check it first.
+Malware signatures*	high	New malware is not recognised.
+Vulnerability database*	high	Newer vulnerabilities are not recognised.
+trivy: *	medium	A known flaw in software on this PC. It matters most if the program faces the network or opens files from others.
+grype: *	medium	A known flaw in software on this PC. It matters most if the program faces the network or opens files from others.
+osv: *	medium	A known flaw in software on this PC. It matters most if the program faces the network or opens files from others.
+Lynis suggestion*	medium	Hardening advice, not a hole by itself.
+Lynis: *	medium	A setting that makes an attack easier.
+Shell history: *	high	History files are read by many tools and copied in backups.
+Code folders: *	high	Code is copied, shared and pushed; the key goes with it.
+*: jwt	low	It gives access until it expires.
+*: curl auth*	low	It may be an example, or a real password in a command.
+*: generic api key	low	Matched by its looks only.
+*: aws access token	low	It can open an AWS account. The pattern also matches other text.
+*: *	high	Whoever reads this file can use the key as you until you replace it.

@@ -1,0 +1,13 @@
+# Gitleaks rules for supercheck. Passed explicitly, so a scanned folder cannot bring its own rules.
+[extend]
+useDefault = true
+# Matches any 40-character git commit id.
+disabledRules = ["sourcegraph-access-token"]
+
+[[allowlists]]
+description = "third-party code, caches and build output"
+paths = [
+  '''/(node_modules|\.git|\.venv|venv|site-packages|vendor|target|dist|build|\.next|extensions|installed-plugins)/''',
+  '''/plugins/(cache|marketplaces)/''',
+  '''/(Cache|CachedData|Code Cache|GPUCache|cache|blob_storage|browser_recordings|antigravity-browser-profile)/''',
+]

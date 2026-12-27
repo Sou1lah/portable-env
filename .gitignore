@@ -1,0 +1,22 @@
+# Downloaded or built by the scripts
+vendor/
+node_modules/
+usb/runtime/*.tar.gz
+runtime-build/
+
+# Private data
+usb/auth/
+usb/reports/
+usb/private-template/*/*
+!usb/private-template/*/.keep
+.env
+*.age
+*.log
+staged/
+usb-backup-*/
+vault-backup-*/
+docs/old-images/
+menu/target/
+usb/bin/
+usb/security/lynis/
+usb/security/databases/
