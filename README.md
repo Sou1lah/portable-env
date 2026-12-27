@@ -95,3 +95,7 @@ bash build.sh "/run/media/$USER/PORTABLE"
 OpenCode and Iris are not downloaded by these scripts: copy their programs to `vendor/bin/linux-x86_64/` yourself. Tests are in `test/`. The full manual is [usb/README.md](usb/README.md).
 
 <div align="center"><sub>Built with age, tmux, Neovim, osquery, gitleaks, Lynis, Trivy, Grype, OSV-Scanner, ClamAV, Nmap and Ratatui.</sub></div>
+
+## License
+
+[MIT](LICENSE). The bundled zsh plugins keep their own licenses.
